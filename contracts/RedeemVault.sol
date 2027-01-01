@@ -23,6 +23,12 @@ interface IVaultFundingRef {
     function fundRedeemVault(address asset, uint256 amount) external;
 }
 
+interface IVaultAutoRollDeadlineRef {
+    function cancelAutoRollDeadlineByEpoch(
+        uint256 epochId
+    ) external view returns (uint256);
+}
+
 interface IVaultDrtSyncRef {
     function syncRolledPositionDrt(
         address owner,
@@ -55,10 +61,24 @@ contract RedeemVault is VaultCommonBase, ReentrancyGuard {
     uint256 internal constant DEFAULT_MATURITY_CLAIM_REVIEW_WINDOW = 7 days;
     mapping(uint256 => uint256) private maturityClaimReviewWindowByEpoch;
 
+    struct EarlyWithdrawAutoRollSnapshot {
+        bool autoRoll;
+        uint256 epochId;
+    }
+
+    mapping(uint256 => EarlyWithdrawAutoRollSnapshot)
+        private earlyWithdrawAutoRollSnapshotByRequest;
+    uint256 internal constant DEFAULT_AUTO_ROLL_CONFIRMATION_WINDOW = 7 days;
+
     event PositionAutoRolled(
         uint256 indexed positionId,
         address indexed user,
         uint256 newEpochId
+    );
+    event AutoRollRestored(
+        uint256 indexed positionId,
+        uint256 indexed requestId,
+        uint256 epochId
     );
     event EarlyWithdrawRequested(
         uint256 indexed requestId,
@@ -302,6 +322,62 @@ contract RedeemVault is VaultCommonBase, ReentrancyGuard {
         earlyWithdrawClaimInitialApyBps[claimId] = apyBps;
     }
 
+    /// @dev Restore the autoRoll value captured when an early-withdraw
+    /// request was created, after that request is rejected or expires.
+    /// Restoration is deliberately narrow: it only undoes the disabling
+    /// done by `earlyWithdraw` itself, for the same epoch, while the
+    /// position is still active, and only before the auto-roll cancel
+    /// deadline. It is not a general enableAutoRoll.
+    function _restoreAutoRollAfterEarlyWithdraw(
+        uint256 requestId,
+        uint256 positionId
+    ) internal {
+        EarlyWithdrawAutoRollSnapshot memory snapshot =
+            earlyWithdrawAutoRollSnapshotByRequest[requestId];
+        if (snapshot.epochId == 0) return;
+        delete earlyWithdrawAutoRollSnapshotByRequest[requestId];
+        if (!snapshot.autoRoll) return;
+
+        VaultStore.Position memory p = _loadPosition(positionId);
+        if (
+            p.autoRoll ||
+            p.status != VaultStore.PositionStatus.Active ||
+            p.shares == 0 ||
+            p.epochId != snapshot.epochId
+        ) return;
+
+        (uint256 epochStartAt, , , uint256 epochEndAt, , , , ) = _getEpoch(
+            p.epochId
+        );
+        uint256 configuredDeadline;
+        try
+            IVaultAutoRollDeadlineRef(vault).cancelAutoRollDeadlineByEpoch(
+                p.epochId
+            )
+        returns (uint256 deadline) {
+            configuredDeadline = deadline;
+        } catch {
+            configuredDeadline = 0;
+        }
+        uint256 cancelDeadline;
+        if (configuredDeadline != 0) {
+            cancelDeadline = configuredDeadline;
+        } else if (
+            epochEndAt <= epochStartAt ||
+            epochEndAt - epochStartAt <= DEFAULT_AUTO_ROLL_CONFIRMATION_WINDOW
+        ) {
+            cancelDeadline = epochStartAt;
+        } else {
+            cancelDeadline =
+                epochEndAt - DEFAULT_AUTO_ROLL_CONFIRMATION_WINDOW;
+        }
+        if (block.timestamp >= cancelDeadline) return;
+
+        p.autoRoll = true;
+        _savePosition(p);
+        emit AutoRollRestored(positionId, requestId, p.epochId);
+    }
+
     function _ensureNoPendingEarlyWithdraw(uint256 positionId) internal {
         if (address(earlyWithdrawReview) == address(0)) return;
         uint256 pendingReqId = store.pendingEarlyWithdrawRequestIdByPosition(
@@ -312,6 +388,13 @@ contract RedeemVault is VaultCommonBase, ReentrancyGuard {
             .getEffectiveStatus(address(this), pendingReqId);
         if (status != EarlyWithdrawReview.RequestStatus.Pending) {
             store.clearPendingEarlyWithdrawRequestIdByPosition(positionId);
+            if (status == EarlyWithdrawReview.RequestStatus.Rejected) {
+                // Covers both reviewer rejection already recorded and
+                // review-deadline expiry (effective status Rejected).
+                _restoreAutoRollAfterEarlyWithdraw(pendingReqId, positionId);
+            } else {
+                delete earlyWithdrawAutoRollSnapshotByRequest[pendingReqId];
+            }
             _recordUserPosition(positionId);
             return;
         }
@@ -618,6 +701,7 @@ contract RedeemVault is VaultCommonBase, ReentrancyGuard {
         ) = _getEpoch(p.epochId);
         if (block.timestamp < epochStartAt) revert Errors.RedeemTooEarly();
         if (block.timestamp >= epochEndAt) revert Errors.LockupEnded();
+        bool autoRollBeforeRequest = p.autoRoll;
         if (p.autoRoll) {
             p.autoRoll = false;
             _savePosition(p);
@@ -644,6 +728,11 @@ contract RedeemVault is VaultCommonBase, ReentrancyGuard {
         if (address(earlyWithdrawReview) == address(0))
             revert Errors.InvalidZeroAddress();
         requestId = store.consumeNextEarlyWithdrawRequestId();
+        earlyWithdrawAutoRollSnapshotByRequest[requestId] =
+            EarlyWithdrawAutoRollSnapshot({
+                autoRoll: autoRollBeforeRequest,
+                epochId: p.epochId
+            });
         uint256 reviewDeadline = block.timestamp + 14 days;
         if (reviewDeadline > epochEndAt) {
             reviewDeadline = epochEndAt;
@@ -812,6 +901,7 @@ contract RedeemVault is VaultCommonBase, ReentrancyGuard {
         if (pending != requestId)
             revert Errors.InvalidPendingEarlyWithdrawRequest();
         store.clearPendingEarlyWithdrawRequestIdByPosition(positionId);
+        _restoreAutoRollAfterEarlyWithdraw(requestId, positionId);
         _recordUserPosition(positionId);
     }
 
@@ -1228,6 +1318,7 @@ contract RedeemVault is VaultCommonBase, ReentrancyGuard {
         if (block.timestamp >= _latestEpochEndAt(epochId)) {
             revert Errors.LockupEnded();
         }
+        delete earlyWithdrawAutoRollSnapshotByRequest[requestId];
 
         uint256 forfeitFee = _previewProtocolFee(forfeitedYield);
         uint256 forfeitedYieldNet = forfeitedYield - forfeitFee;
